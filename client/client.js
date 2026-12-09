@@ -9,6 +9,7 @@ window.__ModuleLoader__.load({
     const PKG = 'dsh-super-leader';
     const NS = 'superLeader';
     const ENTRY_ID = 'super-leader';
+    const PROJECTION_KEY = 'superLeaderTools';
     const TIMEOUT = { key: 'workerApprovalTimeoutSeconds', default: 30, min: 5, max: 600 };
     const FIELDS = ['workspaceRoots', 'workerPreset', 'fullAccessPresets', 'writeTools', 'workerApprovalMode', TIMEOUT.key, 'workerManualApprovalTools', 'allowTools', 'reportMaxChars'];
 
@@ -55,6 +56,10 @@ window.__ModuleLoader__.load({
       tool_dispatch_task: 'Dispatch task',
       tool_cancel_task: 'Cancel task',
       tool_set_session_model: 'Change session model',
+      badgePresetLabel: 'Leader preset',
+      badgeToolsLabel: 'Leader tools',
+      badgeToolsEnabled: 'Leader orchestration tools enabled',
+      badgeToolsHint: 'Leader orchestration tools enabled (run /leader off to disable)',
     };
     const zh = {
       summary: 'Leader 预设：澄清需求、派发任务、转达结果。在这里配置根目录、审批和可用工具。',
@@ -99,6 +104,10 @@ window.__ModuleLoader__.load({
       tool_dispatch_task: '派发任务',
       tool_cancel_task: '停止任务',
       tool_set_session_model: '更改会话模型',
+      badgePresetLabel: 'Leader 预设',
+      badgeToolsLabel: 'Leader 工具',
+      badgeToolsEnabled: '已启用 Leader 编排工具',
+      badgeToolsHint: '已为当前会话开启 Leader 编排工具（输入 /leader off 关闭）',
     };
 
     function useStore(subscribe, read) {
@@ -376,21 +385,100 @@ window.__ModuleLoader__.load({
     // class ending in "_headline"); if they change, cards fall back to one
     // paragraph. It applies to every approval card; single-line texts look the
     // same. See DESIGN.md.
-    const APPROVAL_CSS = '[data-approval-key] [class*="_headline"]{white-space:pre-line}';
+    const GLOBAL_CSS = [
+      '[data-approval-key] [class*="_headline"]{white-space:pre-line}',
+      '.sl-row-mark{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;line-height:0}',
+      '.sl-row-mark[data-super-leader-mode="preset"]{color:var(--dsw-alias-state-business-primary)}',
+      '.sl-row-mark[data-super-leader-mode="tools"]{color:var(--dsw-alias-label-secondary)}',
+      '.sl-hover-row{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dsw-alias-label-secondary);margin-top:2px}',
+      '.sl-hover-row[data-super-leader-mode="preset"] .sl-hover-icon{color:var(--dsw-alias-state-business-primary)}',
+      '.sl-hover-row[data-super-leader-mode="tools"] .sl-hover-icon{color:var(--dsw-alias-label-secondary)}',
+      '.sl-hover-icon{display:inline-flex;align-items:center;flex-shrink:0;line-height:0}',
+      '.sl-header-badge{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 7px;border-radius:var(--dsw-radius-sm,6px);font-size:12px;font-weight:500;line-height:1;white-space:nowrap;user-select:none;color:var(--dsw-alias-state-business-primary);border:1px solid color-mix(in srgb,var(--dsw-alias-state-business-primary) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 8%,transparent)}',
+    ].join('\n');
+
+    function modeFromValues(values) {
+      const proj = values?.[PROJECTION_KEY];
+      if (proj && (proj.mode === 'preset' || proj.mode === 'tools' || proj.mode === 'off')) return proj.mode;
+      if (values?.agentPreset === 'leader') return 'preset';
+      return 'off';
+    }
+
+    function LeaderIcon({ filled, size = 13 }) {
+      const path = 'M2.2 12.2h11.6l.8-6.7-3.4 2.6L8 3.6 4.8 8.1 1.4 5.5l.8 6.7Z';
+      return h('svg', {
+        width: size, height: size, viewBox: '0 0 16 16',
+        fill: filled ? 'currentColor' : 'none',
+        stroke: 'currentColor',
+        strokeWidth: filled ? 1.1 : 1.45,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+      }, h('path', { d: path }));
+    }
+
+    function SidebarLeaderMark({ ctx, sessionId, useSessions }) {
+      useStore(cb => ctx.locale.subscribe(cb), () => ctx.locale.getSnapshot?.().revision ?? langOf(ctx));
+      const mode = typeof useSessions === 'function'
+        ? useSessions(state => modeFromValues(state?.projectionsBySession?.[sessionId]?.values))
+        : 'off';
+      if (mode !== 'preset' && mode !== 'tools') return null;
+      const t = makeT(ctx);
+      const label = mode === 'preset' ? t('badgePresetLabel') : t('badgeToolsEnabled');
+      return h('span', {
+        className: 'sl-row-mark',
+        'data-super-leader-mode': mode,
+        title: label,
+        'aria-label': label,
+      }, h(LeaderIcon, { filled: mode === 'preset', size: 13 }));
+    }
+
+    function SidebarLeaderHover({ ctx, sessionId, useSessions }) {
+      useStore(cb => ctx.locale.subscribe(cb), () => ctx.locale.getSnapshot?.().revision ?? langOf(ctx));
+      const mode = typeof useSessions === 'function'
+        ? useSessions(state => modeFromValues(state?.projectionsBySession?.[sessionId]?.values))
+        : 'off';
+      if (mode !== 'preset' && mode !== 'tools') return null;
+      const t = makeT(ctx);
+      const label = mode === 'preset' ? t('badgePresetLabel') : t('badgeToolsEnabled');
+      return h('div', { className: 'sl-hover-row', 'data-super-leader-mode': mode },
+        h('span', { className: 'sl-hover-icon' }, h(LeaderIcon, { filled: mode === 'preset', size: 12 })),
+        h('span', null, label));
+    }
+
+    function HeaderLeaderBadge({ ctx, sessionId, useProjection, useSessions }) {
+      useStore(cb => ctx.locale.subscribe(cb), () => ctx.locale.getSnapshot?.().revision ?? langOf(ctx));
+      const proj = typeof useProjection === 'function' ? useProjection(PROJECTION_KEY) : undefined;
+      const listMode = typeof useSessions === 'function'
+        ? useSessions(state => modeFromValues(state?.projectionsBySession?.[sessionId]?.values))
+        : 'off';
+      const mode = proj && (proj.mode === 'preset' || proj.mode === 'tools' || proj.mode === 'off') ? proj.mode : listMode;
+      if (mode !== 'tools') return null;
+      const t = makeT(ctx);
+      return h('span', {
+        className: 'sl-header-badge',
+        'data-super-leader-mode': 'tools',
+        title: t('badgeToolsHint'),
+        'aria-label': t('badgeToolsHint'),
+      }, h(LeaderIcon, { filled: false, size: 12 }), h('span', null, t('badgeToolsLabel')));
+    }
 
     function apply(ctx) {
       ctx.effect(() => {
         const style = document.createElement('style');
-        style.dataset.superLeader = 'approval';
-        style.textContent = APPROVAL_CSS;
+        style.dataset.superLeader = 'styles';
+        style.textContent = GLOBAL_CSS;
         document.head.appendChild(style);
         return () => style.remove();
-      }, 'super-leader: approval line breaks');
+      }, 'super-leader: global styles');
       ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'super-leader: dictionaries');
       const form = ctx.configForms.get(ENTRY_ID);
       const View = props => h(Card, { ctx, form, view: props?.view });
       ctx.effect(() => ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({ name: 'plugins.bundle.config', key: PKG, locale: NS }, View)), 'super-leader: settings on the plugin page');
       ctx.effect(() => ctx.slots.inject('plugins.row.config', () => ctx.slots.register({ name: 'plugins.row.config', key: `${PKG}#${ENTRY_ID}`, locale: NS }, View)), 'super-leader: settings on the row page');
+      ctx.effect(() => ctx.slots.inject('sidebar.session.row.trailing', () => ctx.slots.register({ name: 'sidebar.session.row.trailing', id: 'super-leader-mark', order: 20, locale: NS }, props => h(SidebarLeaderMark, { ...props, ctx }))), 'super-leader: sidebar session badge');
+      ctx.effect(() => ctx.slots.inject('sidebar.session.row.hover', () => ctx.slots.register({ name: 'sidebar.session.row.hover', id: 'super-leader-hover', order: 20, locale: NS }, props => h(SidebarLeaderHover, { ...props, ctx }))), 'super-leader: sidebar hover status');
+      ctx.effect(() => ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({ name: 'conversation.session.header.actions', id: 'super-leader-badge', order: -5, locale: NS }, props => h(HeaderLeaderBadge, { ...props, ctx }))), 'super-leader: header leader tools badge');
     }
 
     return { inject, apply };

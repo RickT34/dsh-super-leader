@@ -17,9 +17,19 @@ Leader preset now also mounts `@deepseek-ai/dsh-tool-web`, `@deepseek-ai/dsh-too
 
 | 部分 | 位置 | 作用 |
 |---|---|---|
-| Host 插件 `dsh-super-leader` | 主机平面，`src/host.js` | 任务台账、Leader 审批闸门与工具白名单、下属审批与回报 |
-| 工具插件 `dsh-super-leader/tools` | 只挂在 Leader 预设内，`src/tools.js` | 注册 Leader 工具 |
+| Host 插件 `dsh-super-leader` | 主机平面，`src/host.js` | 任务台账、编排工具条件注册、`/leader` 命令与会话投影、Leader 审批闸门与工具白名单、下属审批与回报 |
+| 工具插件 `dsh-super-leader/tools` | 只挂在 Leader 预设内，`src/tools.js` | 注入 `LEADER_PERSONA` 与 `read_memory` / `write_memory`（并导出 10 个编排工具供 Host 侧按条件注册） |
 | Leader 预设 `leader` | `cordis.patch.yml` | persona + AGENTS.md 指令 + 时间上下文 + 上下文压缩 + `ask_user_question` + Leader 工具 |
+| 浏览器端插件 | `client/client.js` | 插件设置表单、审批卡片换行样式、侧边栏与会话标题栏的 Leader 专属标识 |
+
+## 任意会话的 `/leader` 编排工具开关与专属标识
+
+除新建 `leader` 预设会话外，任何顶层会话（无论原预设是什么）都可以在输入框中运行 `/leader` 命令来按需开关 10 个编排类 Leader 工具（`list_workspaces`、`list_sessions`、`read_session`、`task_status`、`create_workspace`、`dispatch_task`、`answer_approval`、`list_models`、`set_session_model`、`cancel_task`；`read_memory` / `write_memory` 仍仅属于 `leader` 预设）：
+
+- **命令用法**：`/leader`（切换开/关）、`/leader on`、`/leader off`、`/leader status`。子代理会话拒绝启用；原生 `leader` 预设会话不支持关闭。
+- **身份拆分**：Host 区分 `isLeaderPreset` 与 `hasLeaderTools`。`denyGlobals` 工具白名单与 `LEADER_PERSONA` 仅作用于 `isLeaderPreset`，其他预设开启 `/leader` 后保留原有全部工具和人格，仅额外注入一段简洁的编排工具指引（`super-leader:tools-guide`）。审批闸门、下属审批转交、防递归派发与 `list_sessions` / `read_session` 标记均按 `hasLeaderTools` 生效；执行 `/leader off` 时立即释放该会话持有的待决下属审批。
+- **工具激活与持久化**：10 个编排工具在 Host 侧全局注册并挂 `{ when: ({ agent }) => hasLeaderTools(agent) }`，由 DSH 在每步准备时统一求值（兼容 Native 与 PTC），并从 `denyGlobals` 与设置页的 `globalTools` 列表中排除。开关状态不写入自定义日志事件，而是通过 `sessionProjections`（key 为 `superLeaderTools`，`summary: true`）折叠内置的 `command/run`、`command/done` 和 `agent-preset/selected` 事件，输出 `{ enabled, mode: 'preset' | 'tools' | 'off' }`，天然支持重启恢复、会话 fork 与插件卸载兼容。
+- **Web UI 专属标识**：浏览器端插件（`client/client.js`）通过 `sidebar.session.row.trailing`、`sidebar.session.row.hover`（读取列表投影，不激活未打开的会话）和 `conversation.session.header.actions` 纯展示标识——原生 Leader 预设使用实心皇冠主色图标，`/leader` 开启的会话使用描边皇冠图标并在标题栏原预设旁展示「Leader 工具」徽章。
 
 ## 只用我们提供的工具
 

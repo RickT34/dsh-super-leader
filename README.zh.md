@@ -4,7 +4,7 @@
 
 **用一个聊天窗口管理你所有的 DSH 会话。** 你只管告诉 Leader 想做什么，它判断这件事属于哪个项目、哪个会话，交给下属会话去做，做完再告诉你结果。
 
-**0.6.3 新增：** README 说明了如何为 Leader 的 `session_search` 等工具启用 Session 全文搜索（DSH 默认关闭）。见 [Session 全文搜索](#session-全文搜索) 和 [更新日志](CHANGELOG.md)。
+**0.7.0 新增：** 在任意顶层会话中输入 `/leader` 即可按需开放或关闭 10 个 Leader 编排工具（保留原预设的全部工具），并在侧边栏与会话顶部展示专属标识。见 [在任意会话中使用 `/leader` 开放编排工具](#在任意会话中使用-leader-开放编排工具) 和 [更新日志](CHANGELOG.md)。
 
 DSH 的每个会话只在一个工作区里干活。项目一多，你就得记住哪个会话在做什么，再来回切换。在 Web 界面里这已经很麻烦，用手机通过 IM 机器人操作就更麻烦，因为一个聊天同一时间只绑定一个会话。Leader 会话是所有会话的统一入口：你只跟 Leader 说话，由 Leader 去跟各个会话打交道。
 
@@ -95,6 +95,16 @@ dsh plugin --profile web add dsh-super-leader
 4. 告诉它你想做什么。
 
 默认只允许在 `~/Work` 下新建工作区，可以在设置里修改（见[配置](#配置)）。
+
+### 在任意会话中使用 `/leader` 开放编排工具
+
+即使当前会话不是 Leader 预设（例如 Standard、PTC 或其他自定义预设），也可以在输入框中输入 `/leader` 按需开放或关闭 Leader 编排工具：
+
+- `/leader`：切换当前会话的 10 个 Leader 编排工具（开 ↔ 关）
+- `/leader on` / `/leader off`：显式开启或关闭
+- `/leader status`：查看当前状态
+
+开启后，当前会话会**保留原预设的全部工具和角色**，额外获得 10 个编排类工具（`list_workspaces`、`list_sessions`、`read_session`、`task_status`、`create_workspace`、`dispatch_task`、`answer_approval`、`list_models`、`set_session_model`、`cancel_task`；`read_memory` / `write_memory` 仍仅属于 Leader 预设），并同样受写操作审批、下属审批转交和防递归派发保护。侧边栏会为拥有 Leader 工具的会话展示专属皇冠标识（原生 Leader 预设为实心主色，`/leader` 开启为描边样式），会话顶部原预设旁也会展示纯展示的 **Leader 工具** 徽章。
 
 ## 在手机上用（dsh-im）
 

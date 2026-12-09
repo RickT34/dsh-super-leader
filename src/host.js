@@ -8,13 +8,16 @@ import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 import z from '@deepseek-ai/schemastery';
 import {
-  ADDED_WRITE_TOOLS, DEFAULT_FULL_ACCESS, DEFAULT_PRESET_ID, DEFAULT_WRITE_TOOLS, Ledger, LeaderError, effectiveWriteTools,
+  ADDED_WRITE_TOOLS, DEFAULT_FULL_ACCESS, DEFAULT_PRESET_ID, DEFAULT_WRITE_TOOLS,
+  LEADER_COMMAND_NAME, LEADER_PROJECTION_KEY, LEADER_TOOLS_GUIDE, ORCHESTRATION_TOOL_NAMES,
+  Ledger, LeaderError, createLeaderToolsProjection, effectiveWriteTools, leaderToolsOfEvents, parseLeaderCommand,
   OPEN_STATUSES, approvalReason, dispatchApprovalText, formatModel, leaderReport, reconcileTask, reportNote, reportState, modelApprovalText, titleOfEvents, lastRequestOf, modelOfEvents, newTaskId, sameSelection, planWorkspaceDirectory, resolveRoot, sessionDigest, statusForTurnEnd,
   textOf, truncate, workerBrief,
 // Version the pure helper import for live profiles: DSH may reload this entry
 // while retaining its previously imported relative module in Node's ESM cache.
-} from './core.js?worker-approval=1';
+} from './core.js?leader-tools=1';
 import { runtime } from './runtime.js';
+import { registerOrchestrationTools } from './tools.js?leader-tools=1';
 import { approvalDetails, approvalSummary, currentTurnEvents, pendingApprovals } from './worker-approval.js';
 import { createApprovalRelay } from './approval-relay.js';
 
@@ -79,18 +82,132 @@ export function apply(ctx, config) {
   };
   const ledger = new Ledger(config.ledgerFile || join(dshHome(), 'super-leader', 'ledger.json'));
   const ready = ledger.load();
-  const isLeader = agent => agent !== undefined && presetOf(ctx, agent) === presetId;
+  const ORCHESTRATION_TOOLS = new Set(ORCHESTRATION_TOOL_NAMES);
+
+  // ── per-session /leader projection & identity ────────────────────────────
+  let leaderProjectionHandle;
+  const projectionDef = createLeaderToolsProjection(presetId);
+  ctx.inject(['sessionProjections'], async scope => {
+    try {
+      const handle = await scope.sessionProjections.register(projectionDef);
+      leaderProjectionHandle = handle;
+      scope.effect(() => () => {
+        if (leaderProjectionHandle === handle) leaderProjectionHandle = undefined;
+      }, 'super-leader tools projection');
+    } catch (error) {
+      ctx.logger.warn(`super-leader: could not register session projection: ${error?.message ?? error}`);
+    }
+  });
+
+  const isSubagentSession = session => session?.header?.origin === 'subagent' || session?.header?.parentSession !== undefined;
+  const isLeaderPreset = agent => agent !== undefined && !isSubagentSession(agent.session) && presetOf(ctx, agent) === presetId;
+  function isLeaderToolsEnabled(session) {
+    if (!session || isSubagentSession(session)) return false;
+    if (leaderProjectionHandle !== undefined) {
+      try { return leaderProjectionHandle.stateOf(session).toolsEnabled === true; } catch { /* fall back to log fold */ }
+    }
+    if (typeof session.snapshotEvents === 'function') {
+      return leaderToolsOfEvents(session.snapshotEvents(), { header: session.header, presetId }).toolsEnabled;
+    }
+    return false;
+  }
+  const hasLeaderTools = agent => agent !== undefined && !isSubagentSession(agent.session)
+    && (isLeaderPreset(agent) || isLeaderToolsEnabled(agent.session));
+
+  // Register the 10 orchestration tools globally with step-time activation so
+  // both native Leader-preset sessions and `/leader`-enabled sessions see them.
+  if (typeof ctx.tools?.register === 'function') {
+    registerOrchestrationTools(ctx.tools, { when: ({ agent }) => hasLeaderTools(agent) });
+  }
+
+  // Non-Leader-preset sessions that enable `/leader` keep their own persona and
+  // tools; inject a concise orchestration guide while their Leader tools are on.
+  ctx.inject(['systemPrompt'], scope => {
+    const order = typeof scope.systemPrompt.getSectionOrder === 'function'
+      ? (scope.systemPrompt.getSectionOrder('TOOL_SUBAGENT') ?? 2800) + 10
+      : 2810;
+    scope.effect(() => scope.systemPrompt.section({
+      name: 'super-leader:tools-guide',
+      order,
+      text: context => {
+        const agent = context?.agent;
+        return agent !== undefined && hasLeaderTools(agent) && !isLeaderPreset(agent) ? LEADER_TOOLS_GUIDE : '';
+      },
+    }), 'super-leader orchestration tools guide');
+  });
+
+  // ── /leader slash command ────────────────────────────────────────────────
+  ctx.inject(['commands'], scope => {
+    scope.commands.register({
+      name: LEADER_COMMAND_NAME,
+      description: 'Enable or disable Leader orchestration tools for this session',
+      input: { hint: '[on|off|status]' },
+      handler: ({ agent, rawInput }) => {
+        if (agent === undefined || agent.session === undefined) {
+          return { kind: 'error', text: 'This command requires an active session.' };
+        }
+        if (isSubagentSession(agent.session)) {
+          return { kind: 'error', text: 'Leader tools cannot be enabled in a subagent session.' };
+        }
+        const cmd = parseLeaderCommand(rawInput);
+        if (cmd.kind === 'invalid') {
+          return { kind: 'error', text: 'Usage: /leader [on|off|status]' };
+        }
+        const preset = isLeaderPreset(agent);
+        const enabled = isLeaderToolsEnabled(agent.session);
+        const toolList = ORCHESTRATION_TOOL_NAMES.join(', ');
+        if (cmd.kind === 'status') {
+          if (preset) {
+            return { kind: 'success', text: `Leader preset session: all Leader tools are always enabled (${toolList}).` };
+          }
+          return {
+            kind: 'success',
+            text: enabled
+              ? `Leader orchestration tools are enabled for this session (${toolList}). Run /leader off to disable.`
+              : 'Leader orchestration tools are off for this session. Run /leader or /leader on to enable.',
+          };
+        }
+        if (preset) {
+          if (cmd.kind === 'off') {
+            return { kind: 'error', text: 'This session uses the Leader preset; Leader tools cannot be disabled here.' };
+          }
+          return { kind: 'success', text: 'This session already uses the Leader preset and has all Leader tools enabled.' };
+        }
+        const target = cmd.kind === 'toggle' ? !enabled : cmd.kind === 'on';
+        if (target === enabled) {
+          return {
+            kind: 'success',
+            text: target
+              ? 'Leader orchestration tools are already enabled for this session. Run /leader off to disable.'
+              : 'Leader orchestration tools are already off for this session. Run /leader on to enable.',
+          };
+        }
+        const timing = agent.status === 'running' ? ' (applies from the next step)' : '';
+        if (target) {
+          approvalRelay.release(entry => entry.workerId === agent.id);
+          return {
+            kind: 'success',
+            text: `Leader orchestration tools enabled for this session${timing}: ${toolList}. Run /leader off to disable.`,
+          };
+        }
+        approvalRelay.release(entry => entry.ownerId === agent.id);
+        return {
+          kind: 'success',
+          text: `Leader orchestration tools disabled for this session${timing}.`,
+        };
+      },
+    });
+  });
 
   // ── tool restriction ─────────────────────────────────────────────────────
-  // Every global tool not in allowTools is denied for Leader agents. Tools the
-  // preset itself mounts are scoped registrations and stay visible.
-  // Candidates come from the global view (no scope): exactly the names
-  // `tools.restrict` accepts, minus nothing the preset registers itself.
+  // Every global tool not in allowTools (other than Leader's own orchestration
+  // tools) is denied for native Leader-preset agents. Non-Leader sessions that
+  // opt into `/leader` keep all of their existing tools.
   // When allowTools changes, the agent's restrictions are dropped and rebuilt.
   const restricted = new Map(); // agent -> { key, denied: Set, disposers: [] }
   const updatingRestrictions = new WeakSet();
   function denyGlobals(agent) {
-    if (!isLeader(agent) || updatingRestrictions.has(agent)) return;
+    if (!isLeaderPreset(agent) || updatingRestrictions.has(agent)) return;
     updatingRestrictions.add(agent);
     try { rebuildRestrictions(agent); } finally { updatingRestrictions.delete(agent); }
   }
@@ -105,7 +222,7 @@ export function apply(ctx, config) {
     }
     if (state === undefined) { state = { key, denied: new Set(), disposers: [] }; restricted.set(agent, state); }
     const globals = [...ctx.tools.view(undefined).visible.keys()];
-    const fresh = globals.filter(name => !allow.has(name) && !state.denied.has(name) && name !== 'run_code');
+    const fresh = globals.filter(name => !allow.has(name) && !state.denied.has(name) && !ORCHESTRATION_TOOLS.has(name) && name !== 'run_code');
     if (fresh.length === 0) return;
     // Mark first: restrict() emits tools/change synchronously, which re-enters here.
     for (const name of fresh) state.denied.add(name);
@@ -118,18 +235,18 @@ export function apply(ctx, config) {
   }
 
   // agents.roots() exists only in some DSH releases (removed by 0.2.2-rc.5);
-  // agents.list() exists in all supported ones. isLeader() filters the result.
+  // agents.list() exists in all supported ones. isLeaderPreset() filters the result.
   const liveAgents = () => ctx.agents.list();
 
   ctx.on('agent/created', ({ agent }) => { denyGlobals(agent); });
   ctx.on('agent-preset/selected', sessionId => {
     const agent = ctx.agents.get(sessionId);
     if (agent !== undefined) queueMicrotask(() => denyGlobals(agent));
-    approvalRelay.release(entry => (entry.ownerId === sessionId && !isLeader(entry.owner))
-      || (entry.workerId === sessionId && isLeader(entry.worker)));
+    approvalRelay.release(entry => (entry.ownerId === sessionId && !hasLeaderTools(entry.owner))
+      || (entry.workerId === sessionId && hasLeaderTools(entry.worker)));
   });
   ctx.on('tools/change', () => {
-    for (const agent of liveAgents()) if (isLeader(agent)) denyGlobals(agent);
+    for (const agent of liveAgents()) if (isLeaderPreset(agent)) denyGlobals(agent);
   });
   ctx.on('agent/disposed', ({ agent }) => {
     restricted.delete(agent);
@@ -137,19 +254,19 @@ export function apply(ctx, config) {
   });
   // Settings edits land between steps; re-check before each Leader step.
   ctx.on('agent/pre-step', (payload, next) => {
-    if (isLeader(payload.agent)) denyGlobals(payload.agent);
+    if (isLeaderPreset(payload.agent)) denyGlobals(payload.agent);
     return next();
   });
   ctx.on('settings/document-updated', ns => {
     if (ns !== 'super-leader') return;
     approvalRelay.release(entry => !setting.relayWorkerApprovals() || setting.manualApprovalTools().has(entry.tool));
-    for (const agent of liveAgents()) if (isLeader(agent)) denyGlobals(agent);
+    for (const agent of liveAgents()) if (isLeaderPreset(agent)) denyGlobals(agent);
   });
 
   // ── approval gate ────────────────────────────────────────────────────────
   ctx.on('tools/pre-execute', async (exec, next) => {
     const agent = exec.agent;
-    if (agent === undefined || exec.name === 'answer_approval' || !setting.writeTools().has(exec.name) || !isLeader(agent)) return next();
+    if (agent === undefined || exec.name === 'answer_approval' || !setting.writeTools().has(exec.name) || !hasLeaderTools(agent)) return next();
     const permission = ctx.get('permissionPresets')?.current(agent.session);
     if (permission !== undefined && setting.fullAccess().has(permission)) return next();
     const downstream = await next();
@@ -211,7 +328,7 @@ export function apply(ctx, config) {
     if (!session || ctx.agents.get(session.id) !== worker || worker.status !== 'running'
         || session.header?.origin === 'subagent' || session.header?.parentSession !== undefined) return;
     const preset = presetOf(ctx, worker);
-    if (preset == null || preset === presetId) return;
+    if (preset == null || hasLeaderTools(worker)) return;
     const turn = ctx.agents.turnBoundaryOf(session).lastTurn;
     const ids = activeTurn.get(session.id)?.get(turn);
     if (!ids?.size) return;
@@ -245,7 +362,7 @@ export function apply(ctx, config) {
   const approvalRelay = createApprovalRelay({
     canAnswer: entry => {
       if (disposed || !setting.relayWorkerApprovals() || setting.manualApprovalTools().has(entry.tool)
-          || ctx.agents.get(entry.ownerId) !== entry.owner || !isLeader(entry.owner)) return false;
+          || ctx.agents.get(entry.ownerId) !== entry.owner || !hasLeaderTools(entry.owner)) return false;
       const route = trackedWorkerTurn(entry.worker);
       return route?.ownerId === entry.ownerId && route.turn === entry.turn;
     },
@@ -286,7 +403,7 @@ export function apply(ctx, config) {
           trackApproval(route, details.approval_id, details.tool, details.call_id);
           if (!disposed && setting.relayWorkerApprovals() && !setting.manualApprovalTools().has(details.tool) && route.ownerId) {
             const owner = ctx.agents.get(route.ownerId);
-            if (isLeader(owner) && typeof owner.followup === 'function') {
+            if (hasLeaderTools(owner) && typeof owner.followup === 'function') {
               response = approvalRelay.offer({
                 id: details.approval_id, owner, ownerId: route.ownerId, worker: request.agent,
                 workerId: route.session.id, turn: route.turn,
@@ -325,7 +442,7 @@ export function apply(ctx, config) {
               if (!task) return;
               const leader = await resolveLeader(task);
               const tasks = pendingTasks();
-              if (!leader || !isLeader(leader) || !tasks.length) return;
+              if (!leader || !hasLeaderTools(leader) || !tasks.length) return;
               const ids = tasks.map(task => task.id);
               leader.followup(relayMessage(route.session.id, `[Leader progress] Worker session ${route.session.id} is waiting for the user to answer a question (tasks: ${ids.join(', ')}). Tell the user to answer it in the worker session or its existing question channel. Do not use answer_approval for this question.`));
               for (const id of ids) notifiedQuestionTasks.add(id);
@@ -542,6 +659,10 @@ export function apply(ctx, config) {
         const ws = bySession.get(item.sessionId) ?? (item.cwd ? byPath.get(item.cwd) : undefined);
         const title = item.projections?.values?.title ?? null;
         const preset = item.projections?.values?.agentPreset ?? null;
+        const leaderProj = item.projections?.values?.[LEADER_PROJECTION_KEY];
+        const liveAgent = ctx.agents.get(item.sessionId);
+        const isPreset = preset === presetId || (liveAgent !== undefined && isLeaderPreset(liveAgent));
+        const hasTools = isPreset || leaderProj?.enabled === true || (liveAgent !== undefined && isLeaderToolsEnabled(liveAgent.session));
         if (needle && !(`${title ?? ''} ${item.cwd ?? ''}`.toLowerCase().includes(needle))) continue;
         const task = latest.get(item.sessionId);
         rows.push({
@@ -552,7 +673,7 @@ export function apply(ctx, config) {
           cwd: item.cwd ?? null,
           running: item.running,
           updated: new Date(item.updatedAt).toISOString(),
-          ...(preset === presetId ? { leader: true } : {}),
+          ...(hasTools ? { leader: true, leader_mode: isPreset ? 'preset' : 'tools' } : {}),
           ...(task ? { last_task: { id: task.id, title: task.title, status: task.status } } : {}),
         });
         if (rows.length >= limit) break;
@@ -567,7 +688,7 @@ export function apply(ctx, config) {
 
     async answerApproval({ approvalId, decision, leader }) {
       if (decision !== 'allowed-once' && decision !== 'rejected') throw new LeaderError('invalid_approval_decision', 'Choose allowed-once or rejected.');
-      if (!isLeader(leader) || !approvalRelay.answer(approvalId, leader, decision)) {
+      if (!hasLeaderTools(leader) || !approvalRelay.answer(approvalId, leader, decision)) {
         throw new LeaderError('approval_not_available', 'This request is no longer answerable by this Leader. It may have expired or gone to the worker’s original approval channel.');
       }
       return { approval_id: approvalId, decision };
@@ -666,7 +787,7 @@ export function apply(ctx, config) {
         if (registry?.archivedSessionIds.includes(sessionId)) throw new LeaderError('archived', `Session ${sessionId} is archived.`);
         const resolved = await controller.resolveAgent(sessionId);
         if ('error' in resolved) throw new LeaderError('session_not_found', `Session ${sessionId} cannot be opened: ${resolved.error?.message ?? resolved.error}`);
-        if (isLeader(resolved.agent)) throw new LeaderError('leader_target', 'Tasks cannot be dispatched to another Leader session.');
+        if (hasLeaderTools(resolved.agent)) throw new LeaderError('leader_target', 'Tasks cannot be dispatched to a session with Leader tools enabled.');
         if (model !== undefined && resolved.agent.status === 'running') {
           throw new LeaderError('worker_running', `Session ${sessionId} is running; changing its model now would also change its current turn. Dispatch without a model, or wait until it is idle.`);
         }
@@ -755,6 +876,12 @@ export function apply(ctx, config) {
         .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))
         .map(task => ({ id: task.id, title: task.title, status: task.status }));
       const { title: _title, ...rest } = digest;
+      const leaderState = live !== undefined
+        ? { preset: isLeaderPreset(live), enabled: hasLeaderTools(live) }
+        : (() => {
+          const folded = leaderToolsOfEvents(snapshot.events, { header, presetId });
+          return { preset: folded.view.mode === 'preset', enabled: folded.view.enabled };
+        })();
       return {
         session: {
           id: sessionId,
@@ -766,7 +893,7 @@ export function apply(ctx, config) {
           archived: registry?.archivedSessionIds.includes(sessionId) ?? false,
           model: formatModel(model.current),
           ...(model.current ? { model_id: model.current } : {}),
-          ...(live !== undefined && isLeader(live) ? { leader: true } : {}),
+          ...(leaderState.enabled ? { leader: true, leader_mode: leaderState.preset ? 'preset' : 'tools' } : {}),
         },
         ...rest,
         leader_tasks: tasks,
@@ -813,7 +940,7 @@ export function apply(ctx, config) {
       const resolved = await controller.resolveAgent(sessionId);
       if ('error' in resolved) throw new LeaderError('session_not_found', `Session ${sessionId} cannot be opened: ${resolved.error?.message ?? resolved.error}`);
       const agent = resolved.agent;
-      if (isLeader(agent)) throw new LeaderError('leader_target', 'Leader sessions are not managed by another Leader.');
+      if (hasLeaderTools(agent)) throw new LeaderError('leader_target', 'Sessions with Leader tools enabled are not managed by another Leader.');
       if (agent.session?.header?.origin === 'subagent' || agent.session?.header?.parentSession !== undefined) {
         throw new LeaderError('not_top_level', `Session ${sessionId} is a subagent session.`);
       }
@@ -938,7 +1065,9 @@ export function apply(ctx, config) {
           permissionPresets: permissions === undefined ? [] : permissions.catalog().options
             .filter(option => option.value !== 'custom')
             .map(option => ({ id: option.value, name: option.name ?? option.value })),
-          globalTools: [...ctx.tools.view(undefined).visible.keys()].filter(name => name !== 'run_code').sort(),
+          globalTools: [...ctx.tools.view(undefined).visible.keys()]
+            .filter(name => name !== 'run_code' && !ORCHESTRATION_TOOLS.has(name))
+            .sort(),
           leaderTools: [...LEADER_WRITE_CANDIDATES],
           alwaysWriteTools: [...ADDED_WRITE_TOOLS],
         };

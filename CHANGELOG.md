@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0
+
+- Add the `/leader` slash command (`/leader`, `/leader on`, `/leader off`, `/leader status`) so any top-level session—regardless of its agent preset—can enable or disable the 10 Leader orchestration tools (`list_workspaces`, `list_sessions`, `read_session`, `task_status`, `create_workspace`, `dispatch_task`, `answer_approval`, `list_models`, `set_session_model`, `cancel_task`) while keeping all of its own preset tools and persona. `read_memory` and `write_memory` remain exclusive to the Leader preset.
+- Apply write-tool approval gates, worker approval routing (with immediate fallback on `/leader off`), and recursion guards consistently to `/leader`-enabled sessions, and inject a concise orchestration guide while enabled.
+- Persist per-session `/leader` state through a `superLeaderTools` session projection folded from built-in command and preset events (surviving restarts and forks with no custom event types).
+- Add read-only Web UI session indicators: subtle crown marks in the sidebar and hover card distinguishing Leader-preset sessions (filled) from `/leader`-enabled sessions (outlined), plus a **Leader tools** header badge next to the preset label for `/leader`-enabled sessions.
+
 ## 0.6.3
 
 - Document the deployment-side `session-query-sqlite` configuration that enables `session_search` and `session_event_search`, the `openAt` choices, the first-search timeout, and recovery when one damaged stored Session blocks the first index build. Code and preset are unchanged.

@@ -21,7 +21,7 @@ async function host(t, tasks = {}, overrides = {}, config = {}) {
   const workspace = { id: 'ws', title: 'Workspace', path: '/w/project', sessionIds: ['worker'] };
   const services = {
     workspaceRegistry: { list: () => [workspace], get: id => id === 'ws' ? workspace : undefined, archivedSessionIds: [] },
-    permissionPresets: { current: () => 'workspace-write' },
+    permissionPresets: { current: () => 'workspace-write', catalog: () => ({ options: [{ value: 'workspace-write', name: 'Workspace Write' }, { value: 'danger-full-access', name: 'Full Access' }] }) },
     agentPresets: { composedPreset: ctx => ctx.preset },
     sessionQuery: { readSession: async id => ({ events: sessions.get(id)?.snapshotEvents() ?? [] }) },
     ...overrides,
@@ -669,4 +669,279 @@ test('global tools from any memory plugin require explicit allowTools entries', 
   h.hooks.get('agent/pre-step')({ agent: h.leader }, () => {});
   assert.deepEqual(names.filter(name => !denied(name)), ['mnemon_runtime_memory', 'other_memory_read', 'explicit_extra']);
   assert.equal(layers.size, 1);
+});
+
+// ── /leader command & per-session Leader tools ───────────────────────────────
+
+async function leaderCommandHost(t, tasks = {}, overrides = {}, config = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'leader-cmd-'));
+  const file = join(dir, 'ledger.json');
+  await writeFile(file, JSON.stringify({ version: 1, tasks, workspaces: {} }));
+  const hooks = new Map();
+  const disposers = [];
+  const registeredTools = new Map();
+  const registeredCommands = new Map();
+  const promptSections = new Map();
+  const routes = new Map();
+  let projectionDef;
+  const sessions = new Map();
+  const agents = new Map();
+  const receipts = [];
+  const logs = [];
+  const workspace = { id: 'ws', title: 'Workspace', path: '/w/project', sessionIds: ['worker', 'coder'] };
+  const services = {
+    workspaceRegistry: { list: () => [workspace], get: id => id === 'ws' ? workspace : undefined, archivedSessionIds: [] },
+    permissionPresets: { current: () => 'workspace-write', catalog: () => ({ options: [{ value: 'workspace-write', name: 'Workspace Write' }, { value: 'danger-full-access', name: 'Full Access' }] }) },
+    agentPresets: { composedPreset: agentCtx => agentCtx.preset, list: async () => [{ id: 'leader', name: 'Leader' }, { id: 'standard', name: 'Standard' }], defaultId: 'standard' },
+    sessionQuery: { readSession: async id => ({ session: sessions.get(id)?.header ?? {}, events: sessions.get(id)?.snapshotEvents() ?? [] }) },
+    llm: {
+      listProviders: () => [{ id: 'p', name: 'P' }],
+      listModels: async () => [{ id: 'm', name: 'M' }],
+      resolveCallConfig: async () => ({}),
+    },
+    ...overrides,
+  };
+  const stateOfSession = session => {
+    let state = projectionDef.init(session.header);
+    for (const item of session.snapshotEvents()) state = projectionDef.apply(state, item);
+    return state;
+  };
+  const ctx = {
+    logger: { warn() {}, info(message) { logs.push(message); } },
+    agents: { withoutInitiator: callback => callback(), get: id => agents.get(id), list: () => [...agents.values()], turnBoundaryOf: session => ({ lastTurn: session.turn ?? 1 }) },
+    sessions: { get: id => sessions.get(id), flush: async () => {} },
+    tools: {
+      register(def, options) { registeredTools.set(def.name, { def, options }); return () => registeredTools.delete(def.name); },
+      view: () => ({ visible: new Map([['bash', {}], ['edit', {}], ...[...registeredTools.keys()].map(name => [name, {}])]) }),
+    },
+    get: name => services[name],
+    on(name, callback) { hooks.set(name, callback); },
+    inject(deps, callback) {
+      const scope = {
+        ...ctx,
+        commands: { register(def) { registeredCommands.set(def.name, def); return () => registeredCommands.delete(def.name); } },
+        sessionProjections: {
+          async register(def) {
+            projectionDef = def;
+            return { stateOf: stateOfSession, dispose: async () => {} };
+          },
+        },
+        systemPrompt: {
+          getSectionOrder: () => 2800,
+          section(sec) { promptSections.set(sec.name, sec); return () => promptSections.delete(sec.name); },
+        },
+        connection: { fetch: { register(route) { routes.set(route.path, route); } } },
+      };
+      if (deps.includes('commands') || deps.includes('sessionProjections') || deps.includes('systemPrompt') || deps.includes('connection')) {
+        void callback(scope);
+      }
+    },
+    effect(callback) { const dispose = callback(); if (typeof dispose === 'function') disposers.push(dispose); },
+  };
+  apply(ctx, { ledgerFile: file, ...config });
+  await setImmediate();
+
+  const makeSession = (id, preset, extraHeader = {}) => {
+    const events = [];
+    const session = {
+      id,
+      turn: 1,
+      header: { cwd: '/w/project', agentPreset: preset, ...extraHeader },
+      snapshotEvents: () => [...events],
+      _events: events,
+    };
+    const agent = {
+      id,
+      ctx: { preset, tools: { restrict: () => () => {} } },
+      status: 'idle',
+      session,
+      model: { current: () => null, select() {} },
+      followup(message) { receipts.push({ to: id, message }); },
+    };
+    sessions.set(id, session);
+    agents.set(id, agent);
+    return { session, agent, events };
+  };
+
+  const leader = makeSession('leader', 'leader');
+  const coder = makeSession('coder', 'standard');
+  const worker = makeSession('worker', 'standard');
+  const sub = makeSession('sub-1', 'standard', { origin: 'subagent', parentSession: 'coder' });
+
+  services.sessionController ??= {
+    async resolveAgent(id) { return { agent: agents.get(id) }; },
+    async list() {
+      return {
+        items: [...sessions.values()].map(s => ({
+          sessionId: s.id,
+          cwd: s.header.cwd,
+          origin: s.header.origin,
+          parentSessionId: s.header.parentSession,
+          running: agents.get(s.id)?.status === 'running',
+          updatedAt: 1000,
+          projections: {
+            values: {
+              title: s.id,
+              agentPreset: s.header.agentPreset,
+              superLeaderTools: projectionDef.wire.view(stateOfSession(s)),
+            },
+          },
+        })),
+      };
+    },
+    async prompt() {},
+  };
+
+  let cmdSeq = 0;
+  const runLeaderCmd = (agent, rawInput = '') => {
+    const cmd = registeredCommands.get('leader');
+    assert.ok(cmd, '/leader command should be registered');
+    const commandId = `cmd-${++cmdSeq}`;
+    agent.session._events.push(event('command/run', { commandId, name: 'leader', args: rawInput, source: { kind: 'user' } }));
+    const result = cmd.handler({ agent, rawInput, commandId });
+    agent.session._events.push(event('command/done', { commandId, kind: result.kind, text: result.text }));
+    return result;
+  };
+
+  t.after(async () => { for (const dispose of disposers.reverse()) dispose(); await rm(dir, { recursive: true }); });
+  const readLedger = async () => JSON.parse(await readFile(file, 'utf8'));
+  return {
+    ctx, hooks, services, sessions, agents, receipts, logs, readLedger,
+    registeredTools, registeredCommands, promptSections, routes, projectionDef, stateOfSession,
+    leader, coder, worker, sub, runLeaderCmd, api: runtime.current,
+  };
+}
+
+test('/leader toggles orchestration tools only, preserves preset tools, and injects concise guide', async t => {
+  const h = await leaderCommandHost(t);
+  // Exactly the 10 orchestration tools are registered globally; memory tools stay preset-only.
+  assert.equal(h.registeredTools.size, 10);
+  assert.equal(h.registeredTools.has('dispatch_task'), true);
+  assert.equal(h.registeredTools.has('answer_approval'), true);
+  assert.equal(h.registeredTools.has('read_memory'), false);
+  assert.equal(h.registeredTools.has('write_memory'), false);
+
+  const visibleFor = agent => [...h.registeredTools.entries()]
+    .filter(([, { options }]) => options.when({ agent }))
+    .map(([name]) => name);
+  const guideFor = agent => h.promptSections.get('super-leader:tools-guide').text({ agent });
+
+  // Initially: Leader preset sees all 10 tools without extra guide; Standard sees none.
+  assert.equal(visibleFor(h.leader.agent).length, 10);
+  assert.equal(guideFor(h.leader.agent), '');
+  assert.deepEqual(visibleFor(h.coder.agent), []);
+  assert.equal(guideFor(h.coder.agent), '');
+
+  // Enable /leader on a Standard session (toggle from off -> on).
+  const onRes = h.runLeaderCmd(h.coder.agent, '');
+  assert.equal(onRes.kind, 'success');
+  assert.match(onRes.text, /enabled/i);
+  assert.equal(visibleFor(h.coder.agent).length, 10);
+  assert.match(guideFor(h.coder.agent), /Leader orchestration tools/);
+  assert.deepEqual(h.projectionDef.wire.view(h.stateOfSession(h.coder.session)), { enabled: true, mode: 'tools' });
+
+  // denyGlobals must NOT restrict a Standard session with /leader on,
+  // and on a Leader preset session it must NOT deny the 10 orchestration tools.
+  let coderRestricted = false;
+  h.coder.agent.ctx.tools = { restrict() { coderRestricted = true; return () => {}; } };
+  h.hooks.get('agent/created')({ agent: h.coder.agent });
+  assert.equal(coderRestricted, false);
+
+  const leaderDenied = [];
+  h.leader.agent.ctx.tools = { restrict({ deny }) { leaderDenied.push(...deny); return () => {}; } };
+  h.hooks.get('agent/created')({ agent: h.leader.agent });
+  assert.deepEqual(leaderDenied.sort(), ['bash', 'edit']);
+
+  // /api/super-leader/options excludes the 10 orchestration tools from globalTools.
+  const optRes = await h.routes.get('/api/super-leader/options').fetch();
+  const options = await optRes.json();
+  assert.deepEqual(options.globalTools, ['bash', 'edit']);
+
+  // Disable via /leader off.
+  const offRes = h.runLeaderCmd(h.coder.agent, 'off');
+  assert.equal(offRes.kind, 'success');
+  assert.deepEqual(visibleFor(h.coder.agent), []);
+  assert.equal(guideFor(h.coder.agent), '');
+  assert.deepEqual(h.projectionDef.wire.view(h.stateOfSession(h.coder.session)), { enabled: false, mode: 'off' });
+
+  // Native Leader preset cannot disable Leader tools; subagent sessions cannot enable them.
+  assert.equal(h.runLeaderCmd(h.leader.agent, 'off').kind, 'error');
+  assert.equal(h.runLeaderCmd(h.leader.agent, '').kind, 'success');
+  assert.deepEqual(h.projectionDef.wire.view(h.stateOfSession(h.leader.session)), { enabled: true, mode: 'preset' });
+  assert.equal(h.runLeaderCmd(h.sub.agent, 'on').kind, 'error');
+  assert.deepEqual(visibleFor(h.sub.agent), []);
+  assert.equal(h.runLeaderCmd(h.coder.agent, 'bogus').kind, 'error');
+});
+
+test('/leader-enabled session uses approval gate, relays worker approvals, releases on /leader off, and blocks recursive dispatch', async t => {
+  const h = await leaderCommandHost(t, {
+    a: { ...task('a'), leaderSessionId: 'coder', sessionId: 'worker' },
+  });
+  h.runLeaderCmd(h.coder.agent, 'on');
+
+  // 1. Write-tool approval gate applies to /leader-enabled sessions.
+  const gate = await h.hooks.get('tools/pre-execute')({
+    agent: h.coder.agent,
+    name: 'dispatch_task',
+    arguments: { title: 'Test', brief: 'Do it', workspace_id: 'ws' },
+  }, async () => ({ kind: 'allow' }));
+  assert.equal(gate.kind, 'ask');
+  assert.match(gate.reason, /dispatch_task/);
+
+  // 2. Anti-recursion: another Leader cannot dispatch to or re-model a /leader-enabled session.
+  await assert.rejects(
+    h.api.dispatch({ leader: h.leader.agent, sessionId: 'coder', title: 'Loop', brief: 'No', mode: 'queue' }),
+    { code: 'leader_target' },
+  );
+  await assert.rejects(
+    h.api.setSessionModel({ leader: h.leader.agent, sessionId: 'coder', model: { provider: 'p', model: 'm' } }),
+    { code: 'leader_target' },
+  );
+
+  // 3. list_sessions and read_session surface leader + leader_mode.
+  const listed = await h.api.listSessions({ limit: 30, leader: h.leader.agent });
+  const coderRow = listed.sessions.find(row => row.id === 'coder');
+  assert.equal(coderRow.leader, true);
+  assert.equal(coderRow.leader_mode, 'tools');
+  const read = await h.api.readSession({ sessionId: 'coder', recentTurns: 4, leader: h.leader.agent });
+  assert.equal(read.session.leader, true);
+  assert.equal(read.session.leader_mode, 'tools');
+
+  // 4. Worker approval relay routes to the /leader-enabled owner, can be answered, and /leader off releases pending asks.
+  fakeApprovalClock(t);
+  const dispatched = await h.api.dispatch({ leader: h.coder.agent, sessionId: 'worker', title: 'Work', brief: 'Go', mode: 'queue' });
+  const saved = (await h.readLedger()).tasks[dispatched.task_id];
+  h.worker.agent.status = 'running';
+  const inputEv = event('user/message', { source: { kind: 'user', rpcId: saved.requestId } });
+  const asked1 = event('approval/asked', { id: 'apr-1', callId: 'call-1', toolName: 'bash', reason: 'run ls' });
+  h.worker.events.push(
+    start(1),
+    inputEv,
+    event('tool/call', { turn: 1, callId: 'call-1', name: 'bash', arguments: { command: 'ls' } }),
+    asked1,
+  );
+  h.hooks.get('session/event')(h.worker.session, inputEv);
+
+  let nativeCalls = 0;
+  const req1 = { agent: h.worker.agent, callId: 'call-1', toolName: 'bash', reason: 'run ls', signal: new AbortController().signal };
+  const pending1 = h.hooks.get('approval/request')(req1, () => { nativeCalls += 1; return 'native-1'; });
+  await advanceApprovalClock(t, 250);
+  assert.ok(h.receipts.some(r => r.to === 'coder' && r.message.content[0].text.includes('apr-1')));
+  const answered = await h.api.answerApproval({ approvalId: 'apr-1', decision: 'allowed-once', leader: h.coder.agent });
+  assert.equal(answered.decision, 'allowed-once');
+  assert.equal(await pending1, 'allowed-once');
+  assert.equal(nativeCalls, 0);
+
+  // A second approval while /leader is on gets released immediately when /leader off runs.
+  const asked2 = event('approval/asked', { id: 'apr-2', callId: 'call-2', toolName: 'bash', reason: 'run rm' });
+  h.worker.events.push(
+    event('approval/decided', { id: 'apr-1', outcome: 'allowed-once' }),
+    event('tool/call', { turn: 1, callId: 'call-2', name: 'bash', arguments: { command: 'rm -rf tmp' } }),
+    asked2,
+  );
+  const req2 = { agent: h.worker.agent, callId: 'call-2', toolName: 'bash', reason: 'run rm', signal: new AbortController().signal };
+  const pending2 = h.hooks.get('approval/request')(req2, () => { nativeCalls += 1; return 'native-fallback'; });
+  assert.equal(h.runLeaderCmd(h.coder.agent, 'off').kind, 'success');
+  assert.equal(await pending2, 'native-fallback');
+  assert.equal(nativeCalls, 1);
 });

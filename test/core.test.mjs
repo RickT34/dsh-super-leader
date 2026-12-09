@@ -295,7 +295,11 @@ test('model approval text names the session and current model', () => {
   assert.match(text.en, /^Leader wants to switch a session to litellm\/pro \(low\)\nSession: Build \(session-1\)/);
 });
 
-import { effectiveWriteTools, ORIGINAL_WRITE_TOOLS, ADDED_WRITE_TOOLS, DEFAULT_WRITE_TOOLS } from '../src/core.js';
+import {
+  effectiveWriteTools, ORIGINAL_WRITE_TOOLS, ADDED_WRITE_TOOLS, DEFAULT_WRITE_TOOLS,
+  ORCHESTRATION_TOOL_NAMES, LEADER_PROJECTION_KEY, parseLeaderCommand,
+  createLeaderToolsProjection, leaderToolsOfEvents,
+} from '../src/core.js';
 
 test('write tools: default, saved lists, and the always-added tools', () => {
   assert.deepEqual(ORIGINAL_WRITE_TOOLS, ['create_workspace', 'dispatch_task', 'cancel_task']);
@@ -308,4 +312,70 @@ test('write tools: default, saved lists, and the always-added tools', () => {
   assert.deepEqual([...effectiveWriteTools([])], ADDED_WRITE_TOOLS);
   // Union, not duplication.
   assert.equal(effectiveWriteTools(['set_session_model', 'dispatch_task']).size, 2);
+});
+
+test('parseLeaderCommand handles toggle, on, off, status and invalid input', () => {
+  assert.deepEqual(parseLeaderCommand(''), { kind: 'toggle' });
+  assert.deepEqual(parseLeaderCommand('   '), { kind: 'toggle' });
+  assert.deepEqual(parseLeaderCommand('on'), { kind: 'on' });
+  assert.deepEqual(parseLeaderCommand(' ON '), { kind: 'on' });
+  assert.deepEqual(parseLeaderCommand('off'), { kind: 'off' });
+  assert.deepEqual(parseLeaderCommand('Status'), { kind: 'status' });
+  assert.deepEqual(parseLeaderCommand('foo bar'), { kind: 'invalid', raw: 'foo bar' });
+});
+
+test('ORCHESTRATION_TOOL_NAMES includes only the 10 orchestration tools', () => {
+  assert.equal(ORCHESTRATION_TOOL_NAMES.length, 10);
+  assert.equal(ORCHESTRATION_TOOL_NAMES.includes('dispatch_task'), true);
+  assert.equal(ORCHESTRATION_TOOL_NAMES.includes('answer_approval'), true);
+  assert.equal(ORCHESTRATION_TOOL_NAMES.includes('read_memory'), false);
+  assert.equal(ORCHESTRATION_TOOL_NAMES.includes('write_memory'), false);
+});
+
+test('leader tools projection folds /leader commands, errors, presets and schemas', () => {
+  const proj = createLeaderToolsProjection('leader');
+  assert.equal(proj.key, LEADER_PROJECTION_KEY);
+  assert.equal(proj.wire.summary, true);
+
+  const cmdRun = (commandId, args) => ev('command/run', { commandId, name: 'leader', args, source: { kind: 'user' } });
+  const cmdDone = (commandId, kind = 'success') => ev('command/done', { commandId, kind });
+
+  const initial = leaderToolsOfEvents([], { header: { agentPreset: 'standard' } });
+  assert.deepEqual(initial.view, { enabled: false, mode: 'off' });
+
+  // Toggle on, failed off (ignored), explicit off, explicit on, status (ignored).
+  const events = [
+    cmdRun('c1', ''),
+    cmdDone('c1', 'success'),
+    cmdRun('c2', 'off'),
+    cmdDone('c2', 'error'),
+    cmdRun('c3', 'status'),
+    cmdDone('c3', 'success'),
+  ];
+  const afterToggle = leaderToolsOfEvents(events, { header: { agentPreset: 'standard' } });
+  assert.equal(afterToggle.toolsEnabled, true);
+  assert.deepEqual(afterToggle.view, { enabled: true, mode: 'tools' });
+
+  events.push(cmdRun('c4', 'off'), cmdDone('c4', 'success'));
+  const afterOff = leaderToolsOfEvents(events, { header: { agentPreset: 'standard' } });
+  assert.equal(afterOff.toolsEnabled, false);
+  assert.deepEqual(afterOff.view, { enabled: false, mode: 'off' });
+
+  // Native leader preset always reports mode: 'preset' and ignores /leader toggles.
+  const presetFold = leaderToolsOfEvents([
+    ev('agent-preset/selected', { agentPreset: 'leader' }),
+    cmdRun('c5', ''),
+    cmdDone('c5', 'success'),
+    cmdRun('c6', 'off'),
+    cmdDone('c6', 'error'),
+  ]);
+  assert.equal(presetFold.toolsEnabled, false);
+  assert.deepEqual(presetFold.view, { enabled: true, mode: 'preset' });
+
+  // Schemas accept valid shapes and reject malformed inputs.
+  const parsed = proj.stateSchema.parse({ preset: 'standard', toolsEnabled: true, running: null });
+  assert.deepEqual(parsed, { preset: 'standard', toolsEnabled: true, running: null });
+  assert.deepEqual(proj.wire.viewSchema.parse(proj.wire.view(parsed)), { enabled: true, mode: 'tools' });
+  assert.throws(() => proj.stateSchema.parse({ preset: 123, toolsEnabled: true, running: null }));
+  assert.throws(() => proj.wire.viewSchema.parse({ enabled: true, mode: 'bogus' }));
 });

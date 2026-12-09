@@ -4,7 +4,7 @@ English | [中文](README.zh.md)
 
 **One chat to run all of your DSH sessions.** Tell the Leader what you want. It works out which project and session the work belongs to, hands it to a worker session, and tells you when it is done.
 
-**New in 0.6.3:** The README explains how to turn on full-text Session search for the Leader's `session_search` tools, which DSH disables by default. See [Full-text Session search](#full-text-session-search) and the [changelog](CHANGELOG.md).
+**New in 0.7.0:** Run `/leader` in any top-level session to enable or disable the 10 Leader orchestration tools without switching presets, with sidebar and header indicators for sessions that have Leader tools. See [Enable Leader tools in any session (`/leader`)](#enable-leader-tools-in-any-session-leader) and the [changelog](CHANGELOG.md).
 
 Each DSH session works in one workspace. Once you have several projects going, you have to remember which session is doing what and switch between them. That is slow in the Web UI and slower from your phone, where an IM bot is bound to one session at a time. A Leader session is one entry point for all of them: you talk to the Leader, and the Leader talks to your sessions.
 
@@ -95,6 +95,16 @@ To install the latest code from GitHub instead: `dsh plugin --profile web add gi
 4. Tell it what you want.
 
 The Leader can create workspaces only under `~/Work` by default. Change that in the settings (see [Configuration](#configuration)).
+
+### Enable Leader tools in any session (`/leader`)
+
+You do not have to start a dedicated Leader-preset session to delegate tasks. In any top-level session (Standard, PTC, or custom preset), run `/leader` in the composer:
+
+- `/leader` — toggle the 10 Leader orchestration tools on or off for the current session
+- `/leader on` / `/leader off` — explicitly enable or disable them
+- `/leader status` — show whether Leader tools are active
+
+A session with `/leader` enabled keeps all of its original preset's tools and persona, and gains the 10 orchestration tools (`list_workspaces`, `list_sessions`, `read_session`, `task_status`, `create_workspace`, `dispatch_task`, `answer_approval`, `list_models`, `set_session_model`, `cancel_task`; `read_memory` and `write_memory` remain exclusive to the Leader preset). Write approvals, worker approval routing, and recursion guards apply the same way as in a Leader-preset session. Sessions with Leader tools show a subtle crown mark in the sidebar (filled for Leader preset, outlined for `/leader`-enabled sessions) and a read-only **Leader tools** badge in the session header.
 
 ## Use it from your phone (dsh-im)
 
