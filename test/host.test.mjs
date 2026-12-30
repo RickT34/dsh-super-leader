@@ -7,6 +7,21 @@ import { setImmediate } from 'node:timers/promises';
 import { apply, Config, readConfig } from '../src/host.js';
 import { runtime } from '../src/runtime.js';
 
+function ledgerReader(file) {
+  const readLedger = async () => JSON.parse(await readFile(file, 'utf8'));
+  const untilLedger = async predicate => {
+    // Approval tests freeze Date while filesystem operations continue in real time.
+    const deadline = performance.now() + 3000;
+    while (performance.now() < deadline) {
+      const data = await readLedger();
+      if (predicate(data)) return data;
+      await setImmediate();
+    }
+    assert.fail('ledger did not reach the expected durable state');
+  };
+  return { readLedger, untilLedger };
+}
+
 async function host(t, tasks = {}, overrides = {}, config = {}, workspaces = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'leader-host-'));
   const file = join(dir, 'ledger.json');
@@ -50,16 +65,7 @@ async function host(t, tasks = {}, overrides = {}, config = {}, workspaces = {})
     },
     async prompt() { throw new Error('Unexpected prompt: recovery must never replay work'); },
   };
-  const readLedger = async () => JSON.parse(await readFile(file, 'utf8'));
-  const untilLedger = async predicate => {
-    const deadline = Date.now() + 3000;
-    while (Date.now() < deadline) {
-      const data = await readLedger();
-      if (predicate(data)) return data;
-      await setImmediate();
-    }
-    assert.fail('ledger did not reach the expected durable state');
-  };
+  const { readLedger, untilLedger } = ledgerReader(file);
   t.after(async () => { for (const dispose of disposers.reverse()) dispose(); await rm(dir, { recursive: true }); });
   return { ctx, hooks, injections, sessions, agents, services, worker, leader, file, readLedger, untilLedger, receipts, logs, api: runtime.current };
 }
@@ -861,9 +867,8 @@ async function leaderCommandHost(t, tasks = {}, overrides = {}, config = {}) {
   };
 
   t.after(async () => { for (const dispose of disposers.reverse()) dispose(); await rm(dir, { recursive: true }); });
-  const readLedger = async () => JSON.parse(await readFile(file, 'utf8'));
   return {
-    ctx, hooks, services, sessions, agents, receipts, logs, readLedger,
+    ctx, hooks, services, sessions, agents, receipts, logs, ...ledgerReader(file),
     registry, registeredCommands, promptSections, routes, projectionDef, stateOfSession,
     leader, coder, worker, sub, runLeaderCmd, api: runtime.current,
   };
@@ -980,6 +985,8 @@ test('/leader-enabled session uses approval gate, relays worker approvals, relea
     asked1,
   );
   h.hooks.get('session/event')(h.worker.session, inputEv);
+  // The event queues a write. Wait for its atomic rename before teardown can remove the directory.
+  await h.untilLedger(data => data.tasks[dispatched.task_id].status === 'running');
 
   let nativeCalls = 0;
   const req1 = { agent: h.worker.agent, callId: 'call-1', toolName: 'bash', reason: 'run ls', signal: new AbortController().signal };
