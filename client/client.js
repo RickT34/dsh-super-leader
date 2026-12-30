@@ -417,11 +417,13 @@ window.__ModuleLoader__.load({
       }, h('path', { d: path }));
     }
 
+    function useListMode(sessionId, useSessions) {
+      return useSessions(state => modeFromValues(state.byId[sessionId]?.projectionValues));
+    }
+
     function SidebarLeaderMark({ ctx, sessionId, useSessions }) {
       useStore(cb => ctx.locale.subscribe(cb), () => ctx.locale.getSnapshot?.().revision ?? langOf(ctx));
-      const mode = typeof useSessions === 'function'
-        ? useSessions(state => modeFromValues(state?.projectionsBySession?.[sessionId]?.values))
-        : 'off';
+      const mode = useListMode(sessionId, useSessions);
       if (mode !== 'preset' && mode !== 'tools') return null;
       const t = makeT(ctx);
       const label = mode === 'preset' ? t('badgePresetLabel') : t('badgeToolsEnabled');
@@ -435,9 +437,7 @@ window.__ModuleLoader__.load({
 
     function SidebarLeaderHover({ ctx, sessionId, useSessions }) {
       useStore(cb => ctx.locale.subscribe(cb), () => ctx.locale.getSnapshot?.().revision ?? langOf(ctx));
-      const mode = typeof useSessions === 'function'
-        ? useSessions(state => modeFromValues(state?.projectionsBySession?.[sessionId]?.values))
-        : 'off';
+      const mode = useListMode(sessionId, useSessions);
       if (mode !== 'preset' && mode !== 'tools') return null;
       const t = makeT(ctx);
       const label = mode === 'preset' ? t('badgePresetLabel') : t('badgeToolsEnabled');
@@ -449,9 +449,7 @@ window.__ModuleLoader__.load({
     function HeaderLeaderBadge({ ctx, sessionId, useProjection, useSessions }) {
       useStore(cb => ctx.locale.subscribe(cb), () => ctx.locale.getSnapshot?.().revision ?? langOf(ctx));
       const proj = typeof useProjection === 'function' ? useProjection(PROJECTION_KEY) : undefined;
-      const listMode = typeof useSessions === 'function'
-        ? useSessions(state => modeFromValues(state?.projectionsBySession?.[sessionId]?.values))
-        : 'off';
+      const listMode = useListMode(sessionId, useSessions);
       const mode = proj && (proj.mode === 'preset' || proj.mode === 'tools' || proj.mode === 'off') ? proj.mode : listMode;
       if (mode !== 'tools') return null;
       const t = makeT(ctx);

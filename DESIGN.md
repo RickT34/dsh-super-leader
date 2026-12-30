@@ -28,7 +28,7 @@ Leader preset now also mounts `@deepseek-ai/dsh-tool-web`, `@deepseek-ai/dsh-too
 
 - **命令用法**：`/leader`（切换开/关）、`/leader on`、`/leader off`、`/leader status`。子代理会话拒绝启用；原生 `leader` 预设会话不支持关闭。
 - **身份拆分**：Host 区分 `isLeaderPreset` 与 `hasLeaderTools`。`denyGlobals` 工具白名单与 `LEADER_PERSONA` 仅作用于 `isLeaderPreset`，其他预设开启 `/leader` 后保留原有全部工具和人格，仅额外注入一段简洁的编排工具指引（`super-leader:tools-guide`）。审批闸门、下属审批转交、防递归派发与 `list_sessions` / `read_session` 标记均按 `hasLeaderTools` 生效；执行 `/leader off` 时立即释放该会话持有的待决下属审批。
-- **工具激活与持久化**：10 个编排工具在 Host 侧全局注册并挂 `{ when: ({ agent }) => hasLeaderTools(agent) }`，由 DSH 在每步准备时统一求值（兼容 Native 与 PTC），并从 `denyGlobals` 与设置页的 `globalTools` 列表中排除。开关状态不写入自定义日志事件，而是通过 `sessionProjections`（key 为 `superLeaderTools`，`summary: true`）折叠内置的 `command/run`、`command/done` 和 `agent-preset/selected` 事件，输出 `{ enabled, mode: 'preset' | 'tools' | 'off' }`，天然支持重启恢复、会话 fork 与插件卸载兼容。
+- **工具激活与持久化**：DSH 0.4 的 Host 通过 `ctx.tools.include` 提供 10 个编排工具。无作用域查询返回工具目录，按 Agent 查询时 `get` 和 `getAll` 都检查 `hasLeaderTools`。设置页和全局工具限制排除这些工具。`sessionProjections` 的 `superLeaderTools` 单元通过 `command/run`、`command/done` 和 `agent-preset/selected` 事件恢复状态。Web 列表读取 `state.byId[sessionId]?.projectionValues`，页头优先使用当前会话的 `useProjection`。
 - **Web UI 专属标识**：浏览器端插件（`client/client.js`）通过 `sidebar.session.row.trailing`、`sidebar.session.row.hover`（读取列表投影，不激活未打开的会话）和 `conversation.session.header.actions` 纯展示标识——原生 Leader 预设使用实心皇冠主色图标，`/leader` 开启的会话使用描边皇冠图标并在标题栏原预设旁展示「Leader 工具」徽章。
 
 ## 只用我们提供的工具
@@ -175,7 +175,7 @@ Host 按 Leader 分队列，每个 Leader 最多保留 8 条待决请求。新�
 ## 新建工作区的安全边界
 
 - 只能在 `workspaceRoots`（默认 `~/Work`）下创建；目录名必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`。
-- 目录已存在：已登记就直接返回该工作区；未登记且非空则报错，除非传 `register_existing: true`。
+- 目录已存在：唯一登记时返回该工作区，多个工作区共用时拒绝覆盖备注。未登记且非空则报错，除非传 `register_existing: true`。
 - 不提供删除或归档工作区的能力。
 
 ## 台账
@@ -183,8 +183,10 @@ Host 按 Leader 分队列，每个 Leader 最多保留 8 条待决请求。新�
 `$DSH_HOME/super-leader/ledger.json`（原子写入）：
 
 ```json
-{ "version": 1, "tasks": { "T-3f9a": { ... } }, "workspaces": { "/abs/path": { "purpose": "..." } } }
+{ "version": 1, "tasks": {}, "workspaces": { "id:workspace-id": { "purpose": "..." } } }
 ```
+
+工作区路径取自 `workspaceRegistry.environments.mainDirectory(ws.defaultEnvironmentId)`。旧路径备注仅在该目录唯一对应一个工作区时作为后备。会话归属以 `ws.sessionIds` 为准。
 
 ## 配置（Host 插件 `super-leader` 行）
 

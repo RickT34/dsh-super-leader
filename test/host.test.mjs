@@ -7,10 +7,10 @@ import { setImmediate } from 'node:timers/promises';
 import { apply, Config, readConfig } from '../src/host.js';
 import { runtime } from '../src/runtime.js';
 
-async function host(t, tasks = {}, overrides = {}, config = {}) {
+async function host(t, tasks = {}, overrides = {}, config = {}, workspaces = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'leader-host-'));
   const file = join(dir, 'ledger.json');
-  await writeFile(file, JSON.stringify({ version: 1, tasks, workspaces: {} }));
+  await writeFile(file, JSON.stringify({ version: 1, tasks, workspaces }));
   const hooks = new Map();
   const injections = [];
   const disposers = [];
@@ -18,9 +18,9 @@ async function host(t, tasks = {}, overrides = {}, config = {}) {
   const agents = new Map();
   const receipts = [];
   const logs = [];
-  const workspace = { id: 'ws', title: 'Workspace', path: '/w/project', sessionIds: ['worker'] };
+  const workspace = { id: 'ws', title: 'Workspace', defaultEnvironmentId: 'env', sessionIds: ['worker'] };
   const services = {
-    workspaceRegistry: { list: () => [workspace], get: id => id === 'ws' ? workspace : undefined, archivedSessionIds: [] },
+    workspaceRegistry: { list: () => [workspace], get: id => id === 'ws' ? workspace : undefined, archivedSessionIds: [], environments: { mainDirectory: () => '/w/project' } },
     permissionPresets: { current: () => 'workspace-write', catalog: () => ({ options: [{ value: 'workspace-write', name: 'Workspace Write' }, { value: 'danger-full-access', name: 'Full Access' }] }) },
     agentPresets: { composedPreset: ctx => ctx.preset },
     sessionQuery: { readSession: async id => ({ events: sessions.get(id)?.snapshotEvents() ?? [] }) },
@@ -30,7 +30,7 @@ async function host(t, tasks = {}, overrides = {}, config = {}) {
     logger: { warn() {}, info(message) { logs.push(message); } },
     agents: { withoutInitiator: callback => callback(), get: id => agents.get(id), list: () => [], turnBoundaryOf: session => ({ lastTurn: session.turn }) },
     sessions: { get: id => sessions.get(id), flush: async () => {} },
-    tools: { view: () => ({ visible: new Map() }) },
+    tools: { include() {}, getAll: () => [] },
     get: name => services[name],
     on(name, callback) { hooks.set(name, callback); },
     inject(deps, callback) { if (deps.includes('sessionQuery')) injections.push(callback); },
@@ -635,11 +635,68 @@ test('transient reads retry, while a confirmed missing worker closes visibly as 
 });
 
 
+test('DSH 0.4 keeps workspace identity separate from its environment and session cwd', async t => {
+  const first = { id: 'one', title: 'Same', defaultEnvironmentId: 'env1', sessionIds: ['worker'] };
+  const second = { id: 'two', title: 'Same', defaultEnvironmentId: 'env2', sessionIds: [] };
+  const rows = [first, second];
+  const registry = {
+    list: () => rows, get: id => rows.find(ws => ws.id === id), archivedSessionIds: [],
+    environments: { mainDirectory(id) {
+      assert.ok(['env1', 'env2'].includes(id));
+      return '/w/project';
+    } },
+  };
+  const h = await leaderCommandHost(t, {}, { workspaceRegistry: registry });
+  const { sessions } = await h.api.listSessions({ leader: h.leader.agent, limit: 10 });
+  assert.equal(sessions.find(s => s.id === 'worker').workspace_id, 'one');
+  assert.equal(sessions.find(s => s.id === 'coder').workspace_id, null);
+  const request = { leader: h.leader.agent, title: 'Test', brief: 'Test', mode: 'queue' };
+  await assert.rejects(h.api.dispatch({ ...request, workspaceId: 'Same' }), { code: 'workspace_not_found' });
+  h.services.sessionController.create = async args => {
+    assert.deepEqual(args, { workspaceId: 'two' });
+    return { sessionId: 'new' };
+  };
+  const result = await h.api.dispatch({ ...request, workspaceId: 'two' });
+  assert.deepEqual(result.workspace, { id: 'two', title: 'Same', path: '/w/project' });
+  const record = (await h.readLedger()).tasks[result.task_id];
+  assert.equal(record.workspaceId, 'two');
+  assert.equal(record.workspacePath, '/w/project');
+});
+
+test('legacy notes are visible only for unambiguous workspace paths', async t => {
+  const h = await host(t, {}, {}, {}, { '/w/project': { purpose: 'Legacy' } });
+  assert.equal((await h.api.listWorkspaces()).workspaces[0].purpose, 'Legacy');
+  const registry = h.services.workspaceRegistry;
+  registry.list = () => [registry.get('ws'), { id: 'other', defaultEnvironmentId: 'other', sessionIds: [] }];
+  assert.deepEqual((await h.api.listWorkspaces()).workspaces.map(ws => ws.purpose), [null, null]);
+});
+
+test('purpose notes follow workspace IDs and ambiguous paths cannot overwrite notes', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'leader-notes-'));
+  t.after(() => rm(root, { recursive: true }));
+  const path = join(root, 'project');
+  const rows = [];
+  const registry = {
+    list: () => rows, environments: { mainDirectory: () => path },
+    resolveByPath: async () => rows[0],
+    create: async () => {
+      rows.push({ id: 'one', title: 'First', defaultEnvironmentId: 'env1', sessionIds: [] });
+      return rows[0];
+    },
+  };
+  const h = await host(t, {}, { workspaceRegistry: registry }, { workspaceRoots: [root] });
+  const input = { name: 'project', purpose: 'First note' };
+  assert.equal((await h.api.createWorkspace(input)).workspace.path, path);
+  rows.push({ ...rows[0], id: 'two', defaultEnvironmentId: 'env2' });
+  await assert.rejects(h.api.createWorkspace({ ...input, purpose: 'Wrong' }), { code: 'ambiguous_workspace' });
+  assert.deepEqual((await h.api.listWorkspaces()).workspaces.map(ws => ws.purpose), ['First note', null]);
+});
+
 test('global tools from any memory plugin require explicit allowTools entries', async t => {
   let allowTools = ['explicit_extra'];
   const h = await host(t, {}, {}, { allowTools: { get: () => allowTools } });
   const names = ['mnemon_runtime_memory', 'mnemon_document_search', 'mnemon_recall', 'other_memory_read', 'other_memory_write', 'bash', 'explicit_extra'];
-  h.ctx.tools.view = () => ({ visible: new Map(names.map(name => [name, {}])) });
+  h.ctx.tools.getAll = () => names.map(name => ({ name }));
   h.ctx.agents.list = () => [h.leader];
   const layers = new Set();
   const denied = name => [...layers].some(layer => layer.has(name));
@@ -679,7 +736,7 @@ async function leaderCommandHost(t, tasks = {}, overrides = {}, config = {}) {
   await writeFile(file, JSON.stringify({ version: 1, tasks, workspaces: {} }));
   const hooks = new Map();
   const disposers = [];
-  const registeredTools = new Map();
+  let registry;
   const registeredCommands = new Map();
   const promptSections = new Map();
   const routes = new Map();
@@ -688,9 +745,9 @@ async function leaderCommandHost(t, tasks = {}, overrides = {}, config = {}) {
   const agents = new Map();
   const receipts = [];
   const logs = [];
-  const workspace = { id: 'ws', title: 'Workspace', path: '/w/project', sessionIds: ['worker', 'coder'] };
+  const workspace = { id: 'ws', title: 'Workspace', defaultEnvironmentId: 'env', sessionIds: ['worker', 'coder'] };
   const services = {
-    workspaceRegistry: { list: () => [workspace], get: id => id === 'ws' ? workspace : undefined, archivedSessionIds: [] },
+    workspaceRegistry: { list: () => [workspace], get: id => id === 'ws' ? workspace : undefined, archivedSessionIds: [], environments: { mainDirectory: () => '/w/project' } },
     permissionPresets: { current: () => 'workspace-write', catalog: () => ({ options: [{ value: 'workspace-write', name: 'Workspace Write' }, { value: 'danger-full-access', name: 'Full Access' }] }) },
     agentPresets: { composedPreset: agentCtx => agentCtx.preset, list: async () => [{ id: 'leader', name: 'Leader' }, { id: 'standard', name: 'Standard' }], defaultId: 'standard' },
     sessionQuery: { readSession: async id => ({ session: sessions.get(id)?.header ?? {}, events: sessions.get(id)?.snapshotEvents() ?? [] }) },
@@ -711,8 +768,8 @@ async function leaderCommandHost(t, tasks = {}, overrides = {}, config = {}) {
     agents: { withoutInitiator: callback => callback(), get: id => agents.get(id), list: () => [...agents.values()], turnBoundaryOf: session => ({ lastTurn: session.turn ?? 1 }) },
     sessions: { get: id => sessions.get(id), flush: async () => {} },
     tools: {
-      register(def, options) { registeredTools.set(def.name, { def, options }); return () => registeredTools.delete(def.name); },
-      view: () => ({ visible: new Map([['bash', {}], ['edit', {}], ...[...registeredTools.keys()].map(name => [name, {}])]) }),
+      include(source) { registry = source; },
+      getAll: scope => [{ name: 'bash' }, { name: 'edit' }, ...registry.getAll(scope)],
     },
     get: name => services[name],
     on(name, callback) { hooks.set(name, callback); },
@@ -807,23 +864,22 @@ async function leaderCommandHost(t, tasks = {}, overrides = {}, config = {}) {
   const readLedger = async () => JSON.parse(await readFile(file, 'utf8'));
   return {
     ctx, hooks, services, sessions, agents, receipts, logs, readLedger,
-    registeredTools, registeredCommands, promptSections, routes, projectionDef, stateOfSession,
+    registry, registeredCommands, promptSections, routes, projectionDef, stateOfSession,
     leader, coder, worker, sub, runLeaderCmd, api: runtime.current,
   };
 }
 
 test('/leader toggles orchestration tools only, preserves preset tools, and injects concise guide', async t => {
   const h = await leaderCommandHost(t);
-  // Exactly the 10 orchestration tools are registered globally; memory tools stay preset-only.
-  assert.equal(h.registeredTools.size, 10);
-  assert.equal(h.registeredTools.has('dispatch_task'), true);
-  assert.equal(h.registeredTools.has('answer_approval'), true);
-  assert.equal(h.registeredTools.has('read_memory'), false);
-  assert.equal(h.registeredTools.has('write_memory'), false);
-
-  const visibleFor = agent => [...h.registeredTools.entries()]
-    .filter(([, { options }]) => options.when({ agent }))
-    .map(([name]) => name);
+  const visibleFor = scope => h.registry.getAll(scope).map(tool => tool.name);
+  assert.equal(visibleFor().length, 10);
+  assert.ok(h.registry.get('answer_approval'));
+  assert.equal(h.registry.get('read_memory'), undefined);
+  assert.equal(h.registry.get('write_memory'), undefined);
+  assert.deepEqual(visibleFor({}), []);
+  assert.deepEqual(visibleFor(h.sub.agent), []);
+  assert.equal(h.registry.get('dispatch_task', h.sub.agent), undefined);
+  assert.equal(h.registry.get('dispatch_task', h.coder.agent), undefined);
   const guideFor = agent => h.promptSections.get('super-leader:tools-guide').text({ agent });
 
   // Initially: Leader preset sees all 10 tools without extra guide; Standard sees none.
@@ -837,6 +893,7 @@ test('/leader toggles orchestration tools only, preserves preset tools, and inje
   assert.equal(onRes.kind, 'success');
   assert.match(onRes.text, /enabled/i);
   assert.equal(visibleFor(h.coder.agent).length, 10);
+  assert.equal(h.registry.get('dispatch_task', h.coder.agent), h.registry.get('dispatch_task'));
   assert.match(guideFor(h.coder.agent), /Leader orchestration tools/);
   assert.deepEqual(h.projectionDef.wire.view(h.stateOfSession(h.coder.session)), { enabled: true, mode: 'tools' });
 
@@ -860,6 +917,7 @@ test('/leader toggles orchestration tools only, preserves preset tools, and inje
   // Disable via /leader off.
   const offRes = h.runLeaderCmd(h.coder.agent, 'off');
   assert.equal(offRes.kind, 'success');
+  assert.equal(h.registry.get('dispatch_task', h.coder.agent), undefined);
   assert.deepEqual(visibleFor(h.coder.agent), []);
   assert.equal(guideFor(h.coder.agent), '');
   assert.deepEqual(h.projectionDef.wire.view(h.stateOfSession(h.coder.session)), { enabled: false, mode: 'off' });
@@ -887,6 +945,7 @@ test('/leader-enabled session uses approval gate, relays worker approvals, relea
   }, async () => ({ kind: 'allow' }));
   assert.equal(gate.kind, 'ask');
   assert.match(gate.reason, /dispatch_task/);
+  assert.match(gate.reason, /\/w\/project/);
 
   // 2. Anti-recursion: another Leader cannot dispatch to or re-model a /leader-enabled session.
   await assert.rejects(

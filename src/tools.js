@@ -1,6 +1,6 @@
 // Leader tools and persona.
 // Orchestration tools are exported via `registerOrchestrationTools` so the host
-// plugin can register them globally with step-time activation (`when`) for both
+// plugin can include them in the registry for both
 // Leader-preset sessions and any session that runs `/leader`.
 // `apply()` stays mounted inside the Leader agent preset to provide the Leader
 // persona and preset-only MEMORY.md tools.
@@ -84,8 +84,8 @@ const card = (title, kind, rawInput) => ({ card: 'generic', title, kind, ...(raw
  * Register the 10 Leader orchestration tools (workspace, session, dispatch,
  * approval, model, and task control — excluding preset-only MEMORY.md tools).
  */
-export function registerOrchestrationTools(tools, options = {}) {
-  const register = definition => tools.register(definition, options);
+export function registerOrchestrationTools(tools) {
+  const register = definition => tools.register(definition);
   return [
     register({
       name: 'list_workspaces',

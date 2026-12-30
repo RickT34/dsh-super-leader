@@ -17,7 +17,7 @@ import {
 // while retaining its previously imported relative module in Node's ESM cache.
 } from './core.js?leader-tools=1';
 import { runtime } from './runtime.js';
-import { registerOrchestrationTools } from './tools.js?leader-tools=1';
+import { registerOrchestrationTools } from './tools.js?leader-tools=2';
 import { approvalDetails, approvalSummary, currentTurnEvents, pendingApprovals } from './worker-approval.js';
 import { createApprovalRelay } from './approval-relay.js';
 
@@ -114,11 +114,15 @@ export function apply(ctx, config) {
   const hasLeaderTools = agent => agent !== undefined && !isSubagentSession(agent.session)
     && (isLeaderPreset(agent) || isLeaderToolsEnabled(agent.session));
 
-  // Register the 10 orchestration tools globally with step-time activation so
-  // both native Leader-preset sessions and `/leader`-enabled sessions see them.
-  if (typeof ctx.tools?.register === 'function') {
-    registerOrchestrationTools(ctx.tools, { when: ({ agent }) => hasLeaderTools(agent) });
-  }
+  // DSH 0.4 queries inclusions with an Agent, a preset scope, or no scope
+  // (catalog). Both single lookups and listings must honor the session switch.
+  const definitions = new Map();
+  registerOrchestrationTools({ register: tool => definitions.set(tool.name, tool) });
+  const visible = scope => scope === undefined || (scope?.session && scope.ctx && hasLeaderTools(scope));
+  ctx.tools.include({
+    get: (name, scope) => visible(scope) ? definitions.get(name) : undefined,
+    getAll: scope => visible(scope) ? [...definitions.values()] : [],
+  });
 
   // Non-Leader-preset sessions that enable `/leader` keep their own persona and
   // tools; inject a concise orchestration guide while their Leader tools are on.
@@ -221,7 +225,7 @@ export function apply(ctx, config) {
       state = undefined;
     }
     if (state === undefined) { state = { key, denied: new Set(), disposers: [] }; restricted.set(agent, state); }
-    const globals = [...ctx.tools.view(undefined).visible.keys()];
+    const globals = ctx.tools.getAll().map(tool => tool.name);
     const fresh = globals.filter(name => !allow.has(name) && !state.denied.has(name) && !ORCHESTRATION_TOOLS.has(name) && name !== 'run_code');
     if (fresh.length === 0) return;
     // Mark first: restrict() emits tools/change synchronously, which re-enters here.
@@ -234,8 +238,6 @@ export function apply(ctx, config) {
     }
   }
 
-  // agents.roots() exists only in some DSH releases (removed by 0.2.2-rc.5);
-  // agents.list() exists in all supported ones. isLeaderPreset() filters the result.
   const liveAgents = () => ctx.agents.list();
 
   ctx.on('agent/created', ({ agent }) => { denyGlobals(agent); });
@@ -611,20 +613,25 @@ export function apply(ctx, config) {
     }
   }
 
+  function workspaceInfo(ws) {
+    const path = requireService('workspaceRegistry').environments.mainDirectory(ws.defaultEnvironmentId);
+    return { id: ws.id, title: ws.title, path };
+  }
+
   // ── service used by the tools ────────────────────────────────────────────
   const service = {
     async listWorkspaces() {
       await ready;
       const registry = requireService('workspaceRegistry');
-      return {
-        workspaces: registry.list().map(ws => ({
-          id: ws.id,
-          title: ws.title,
-          path: ws.path,
-          sessions: ws.sessionIds.length,
-          purpose: ledger.workspaceNote(ws.path)?.purpose ?? null,
-        })),
-      };
+      const rows = registry.list().map(ws => ({ ...workspaceInfo(ws), sessions: ws.sessionIds.length }));
+      const counts = new Map();
+      for (const { path } of rows) counts.set(path, (counts.get(path) ?? 0) + 1);
+      for (const row of rows) {
+        // Older ledgers keyed notes by path. Only reuse an unambiguous note.
+        const legacy = counts.get(row.path) === 1 ? ledger.workspaceNote(row.path) : undefined;
+        row.purpose = (ledger.workspaceNote(`id:${row.id}`) ?? legacy)?.purpose ?? null;
+      }
+      return { workspaces: rows };
     },
 
     async listSessions({ workspaceId, query, limit, leader }, signal) {
@@ -632,10 +639,8 @@ export function apply(ctx, config) {
       const controller = requireService('sessionController');
       const registry = ctx.get('workspaceRegistry');
       const archived = new Set(registry?.archivedSessionIds ?? []);
-      const byPath = new Map();
       const bySession = new Map();
       for (const ws of registry?.list() ?? []) {
-        byPath.set(ws.path, ws);
         for (const id of ws.sessionIds) bySession.set(id, ws);
       }
       let filterIds;
@@ -656,7 +661,7 @@ export function apply(ctx, config) {
         if (item.parentSessionId !== undefined || item.origin === 'subagent' || item.blank) continue;
         if (archived.has(item.sessionId) || item.sessionId === leader.id) continue;
         if (filterIds !== undefined && !filterIds.has(item.sessionId)) continue;
-        const ws = bySession.get(item.sessionId) ?? (item.cwd ? byPath.get(item.cwd) : undefined);
+        const ws = bySession.get(item.sessionId);
         const title = item.projections?.values?.title ?? null;
         const preset = item.projections?.values?.agentPreset ?? null;
         const leaderProj = item.projections?.values?.[LEADER_PROJECTION_KEY];
@@ -745,8 +750,12 @@ export function apply(ctx, config) {
       });
       if (plan.action === 'exists-registered') {
         const ws = await registry.resolveByPath(plan.path);
-        await ledger.setWorkspaceNote(ws.path, { purpose: input.purpose });
-        return { created: false, workspace: { id: ws.id, title: ws.title, path: ws.path }, note: 'The directory was already a workspace; its purpose note was updated.' };
+        if (!ws) throw new LeaderError('workspace_not_found', 'The workspace changed. Call list_workspaces again.');
+        const workspace = workspaceInfo(ws);
+        const matches = registry.list().filter(row => workspaceInfo(row).path === workspace.path);
+        if (matches.length > 1) throw new LeaderError('ambiguous_workspace', 'Multiple workspaces share that directory. Call list_workspaces and dispatch by workspace_id.');
+        await ledger.setWorkspaceNote(`id:${ws.id}`, { purpose: input.purpose });
+        return { created: false, workspace, note: 'The directory was already a workspace; its purpose note was updated.' };
       }
       const steps = [];
       if (plan.action === 'create') {
@@ -769,8 +778,8 @@ export function apply(ctx, config) {
         }
       }
       const ws = await registry.create(plan.path, input.title ?? input.name);
-      await ledger.setWorkspaceNote(ws.path, { purpose: input.purpose });
-      return { created: plan.action === 'create', workspace: { id: ws.id, title: ws.title, path: ws.path }, steps };
+      await ledger.setWorkspaceNote(`id:${ws.id}`, { purpose: input.purpose });
+      return { created: plan.action === 'create', workspace: workspaceInfo(ws), steps };
     },
 
     async dispatch({ leader, title, brief, sessionId, workspaceId, mode, model }, signal) {
@@ -808,6 +817,7 @@ export function apply(ctx, config) {
         targetId = result.sessionId;
         created = true;
       }
+      const place = workspace && workspaceInfo(workspace);
       let modelBefore;
       if (model !== undefined) {
         if (targetAgent === undefined) {
@@ -826,7 +836,7 @@ export function apply(ctx, config) {
       try {
         await ledger.putTask({
           id: taskId, title, brief, status: 'queued', sessionId: targetId,
-          leaderSessionId: leader.id, workspacePath: workspace?.path ?? null,
+          leaderSessionId: leader.id, workspacePath: place?.path ?? null, workspaceId: place?.id ?? null,
           createdAt: now, updatedAt: now, requestId,
         });
         pendingByRequest.set(requestId, taskId);
@@ -847,7 +857,7 @@ export function apply(ctx, config) {
       return {
         task_id: taskId, session_id: targetId, created_session: created,
         ...(model !== undefined ? { model: formatModel(model), previous_model: formatModel(modelBefore) } : {}),
-        workspace: workspace ? { id: workspace.id, title: workspace.title, path: workspace.path } : null,
+        workspace: place ?? null,
         note: 'The worker is running. You will receive a "[Leader report]" message when its turn ends. Tell the user the task was dispatched; do not poll.',
       };
     },
@@ -1065,7 +1075,7 @@ export function apply(ctx, config) {
           permissionPresets: permissions === undefined ? [] : permissions.catalog().options
             .filter(option => option.value !== 'custom')
             .map(option => ({ id: option.value, name: option.name ?? option.value })),
-          globalTools: [...ctx.tools.view(undefined).visible.keys()]
+          globalTools: ctx.tools.getAll().map(tool => tool.name)
             .filter(name => name !== 'run_code' && !ORCHESTRATION_TOOLS.has(name))
             .sort(),
           leaderTools: [...LEADER_WRITE_CANDIDATES],
@@ -1100,7 +1110,7 @@ export function apply(ctx, config) {
       sessionRef: sessionId,
       sessionMissing: events === undefined,
       sessionTitle: events === undefined ? null : titleOfEvents(events),
-      workspace: workspace ? { title: workspace.title, path: workspace.path } : undefined,
+      workspace: workspace && workspaceInfo(workspace),
       ...(workspace || !cwd ? {} : { cwd }),
       running: ctx.agents.get(sessionId)?.status === 'running',
       events,
@@ -1118,7 +1128,7 @@ export function apply(ctx, config) {
         place = { ...rest, mode: args.mode === 'steer' ? 'steer' : 'queue' };
       } else {
         const workspace = findWorkspace(args.workspace_id);
-        place = { kind: 'new', workspaceRef: args.workspace_id, workspace: workspace ? { title: workspace.title, path: workspace.path } : undefined };
+        place = { kind: 'new', workspaceRef: args.workspace_id, workspace: workspace && workspaceInfo(workspace) };
       }
       return {
         reason: approvalReason(exec.name, place),

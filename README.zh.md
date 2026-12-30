@@ -81,13 +81,13 @@ Leader 自己只负责沟通和分派，可以跑在你最便宜的模型上，�
 
 ## 快速开始
 
-需要 DeepSeek Harness `>=0.2.2-rc.1 <0.3.0`。
+Super Leader 0.8.0 适配 DeepSeek Harness `>=0.4.0-rc.2 <0.5.0`，已用 DSH `0.4.0-rc.2` 验证。此版本 DSH 需要 Node.js `^24.22.3 || >=26.13.1`。从 GitHub 安装本次适配版本：
 
 ```sh
-dsh plugin --profile web add dsh-super-leader
+dsh plugin --profile web add github:RickT34/dsh-super-leader
 ```
 
-也可以从 GitHub 安装最新代码：`dsh plugin --profile web add github:RickT34/dsh-super-leader`。
+运行 `dsh plugin --profile web add dsh-super-leader` 会安装 npm 已发布版本，可能落后于本分支。
 
 1. 重启 `dsh web`。
 2. 点 **新会话**，在工作区选择器旁边的模式菜单里选 **Leader**。预设只能在会话还没有内容时选择，所以要用一个新会话。
@@ -164,6 +164,10 @@ Leader 很适合作为聊天机器人唯一对接的会话。配合 `@xmanrui/ds
 | `cancel_task` | 是 | 停止下属会话当前的轮次 |
 
 「是」表示调用会等你点 **允许一次**，除非 Leader 会话的权限预设在 `fullAccessPresets` 里（默认是 `danger-full-access`，即**完全权限**）。哪些工具需要审批由 `writeTools` 决定。旧版本里保存过的列表会保留，并且总会加上 `set_session_model`。
+
+### DSH 0.4 的工作区归属
+
+工作区可以重名，也可以共用目录。请用 `list_workspaces` 返回的 ID 指定目标。显示的路径是工作区默认环境的主目录，位于该目录的会话仍可能没有归属。用途备注按工作区 ID 保存，旧版按路径保存的备注只在路径唯一时显示。多个工作区共用目录时，`create_workspace` 会拒绝覆盖备注。
 
 ### Session 全文搜索
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0
+
+- Target DSH 0.4.0-rc.2 and its Node.js and Schemastery requirements.
+- Use scoped tool lookups and listings for the Leader preset and `/leader`. Read Web badges from the new session store.
+- Resolve workspace directories through environments and track membership and purpose notes by ID. Preserve unambiguous path-based notes from older ledgers.
+
 ## 0.7.0
 
 - Add the `/leader` slash command (`/leader`, `/leader on`, `/leader off`, `/leader status`) so any top-level session—regardless of its agent preset—can enable or disable the 10 Leader orchestration tools (`list_workspaces`, `list_sessions`, `read_session`, `task_status`, `create_workspace`, `dispatch_task`, `answer_approval`, `list_models`, `set_session_model`, `cancel_task`) while keeping all of its own preset tools and persona. `read_memory` and `write_memory` remain exclusive to the Leader preset.

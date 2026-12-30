@@ -81,13 +81,13 @@ The Leader itself only talks and routes, so it can run on the cheapest model you
 
 ## Quick start
 
-Requires DeepSeek Harness `>=0.2.2-rc.1 <0.3.0`.
+Super Leader 0.8.0 targets DeepSeek Harness `>=0.4.0-rc.2 <0.5.0`. Tested with DSH `0.4.0-rc.2`, which requires Node.js `^24.22.3 || >=26.13.1`. Install this revision from GitHub:
 
 ```sh
-dsh plugin --profile web add dsh-super-leader
+dsh plugin --profile web add github:RickT34/dsh-super-leader
 ```
 
-To install the latest code from GitHub instead: `dsh plugin --profile web add github:RickT34/dsh-super-leader`.
+The npm command `dsh plugin --profile web add dsh-super-leader` installs the published version, which may lag behind this branch.
 
 1. Restart `dsh web`.
 2. Click **New Session**, open the mode menu next to the workspace picker, and choose **Leader**. The preset can only be chosen while a session is empty, so use a new session.
@@ -164,6 +164,10 @@ For a running task, `task_status` reports `waiting_for_approval`; `read_session`
 | `cancel_task` | Yes | Stop the worker's current turn |
 
 "Yes" means the call waits for **Allow once** unless the Leader session's permission preset is in `fullAccessPresets` (default `danger-full-access`, shown as **Full access**). `writeTools` sets which tools need approval. A list you saved in an earlier version is kept, and `set_session_model` is always added to it.
+
+### Workspace identity in DSH 0.4
+
+Use the ID from `list_workspaces` when workspaces share a title or directory. The path shown is the main directory of the workspace's default environment. A session in that directory can still be ungrouped. Purpose notes follow the workspace ID. Older path-based notes appear only when the path identifies one workspace. If several workspaces share a directory, `create_workspace` refuses to overwrite a note.
 
 ### Full-text Session search
 

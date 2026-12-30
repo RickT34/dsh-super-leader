@@ -1,6 +1,6 @@
 {
   "name": "dsh-super-leader",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "type": "module",
   "description": "Leader agent preset for DeepSeek Harness: a session that clarifies requirements with the user, routes tasks to workspaces and sessions, dispatches them, and relays the workers' reports. Write actions require approval unless the session runs with full access.",
   "license": "MIT",
@@ -50,8 +50,8 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22.19.0",
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": ">=0.4.0-rc.2 <0.5.0"
   },
   "dsh": {
     "bundle": {
@@ -74,6 +74,6 @@
     "prepublishOnly": "npm test"
   },
   "peerDependencies": {
-    "@deepseek-ai/schemastery": "^3.18.4"
+    "@deepseek-ai/schemastery": "~3.21.0"
   }
 }
